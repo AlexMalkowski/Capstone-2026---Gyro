@@ -5,7 +5,7 @@
 #define PWMC 33
 #define EN 32
 
-#define POLEPAIR 14
+#define POLEPAIR 11
 
 // BLDCMotor(pole pair number);
 BLDCMotor motor = BLDCMotor(POLEPAIR);
@@ -29,7 +29,7 @@ void setup() {
   // power supply voltage [V]
   driver.voltage_power_supply = 20; //set your power supply voltage;
   // limit the maximal dc voltage the driver can set
-  driver.voltage_limit = 10; //set your voltage limit; Usually half of power supply voltage is a good 
+  driver.voltage_limit = 8; //set your voltage limit; Usually half of power supply voltage is a good 
   if(!driver.init()){
     Serial.println("Driver init failed!");
     return;
@@ -40,7 +40,7 @@ void setup() {
   // limiting motor movements
   // start very low for high resistance motors
   // current = voltage / resistance, so try to be well under 1Amp
-  motor.voltage_limit = 3; //set your voltage limit in volts;   // [V]
+  motor.voltage_limit = 8; //set your voltage limit in volts;   // [V]
  
   // open loop control config
   motor.controller = MotionControlType::velocity_openloop;
@@ -52,7 +52,7 @@ void setup() {
   }
 
   // set the target velocity [rad/s]
-  motor.target = 6.28; // one rotation per second
+  motor.target = 10; 
 
   // add target command T
   command.add('T', doTarget, "target velocity");
