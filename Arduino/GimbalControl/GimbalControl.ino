@@ -12,38 +12,34 @@
  *   2. Pair layer       : theta/gamma commands -> alpha/beta references
  *   3. Supervisor layer : STUBS for trajectory generation and fall logic
  *
- * Status legend:  [DONE] = ported from the MATLAB sim, not yet validated on
- *                         hardware
- *                 [TODO] = incomplete, needs your input
+ * Status legend:  [DONE] 
+ *                 [TODO] = incomplete, needs  input
  *
- * NOT TESTED ON HARDWARE. SimpleFOC calls are written from memory of the
- * library API -- check them against the version you install.
  */
 
 #include <SimpleFOC.h>
 
 // ===================================================================
-//  1. CONFIGURATION  (EDIT)
+//  1. CONFIGURATION 
 // ===================================================================
 
-// --- 1a. Pins [TODO: fill from the Teensy 4.1 pinout; check SimpleFOC's
-//         Teensy page for valid 3-PWM pin groupings] -----------------
-#define A_PWM1   -1
-#define A_PWM2   -1
-#define A_PWM3   -1
-#define A_EN     -1
-#define B_PWM1   -1
-#define B_PWM2   -1
-#define B_PWM3   -1
-#define B_EN     -1
-// I2C: Wire (SDA 18/SCL 19) for A, Wire1 (SDA 17/SCL 16) for B  [verify]
+// --- 1a. Pins [fill from the Teensy 4.1 pinout] -----------------
+#define A_PWM1   37
+#define A_PWM2   36
+#define A_PWM3   33
+#define A_EN     32
+#define B_PWM1   0
+#define B_PWM2   1
+#define B_PWM3   2
+#define B_EN     3
+// I2C: Wire (SDA 18/SCL 19) for A, Wire1 (SDA 17/SCL 16) for B
 
 // --- 1b. Motor / driver ---------------------------------------------
-const int   POLE_PAIRS     = 0;      // [TODO] not in the datasheet: count magnets / measure
+const int   POLE_PAIRS     = 11;      
 const float V_SUPPLY       = 20.0f;  // [V]
 const float UQ_LIMIT       = 6.0f;   // [V] same value as hw.Uq_lim in MATLAB
 const float PWM_FREQ_HZ    = 25000;  // [Hz]
-const float ALIGN_VOLTAGE  = 2.0f;   // [V] voltage used by initFOC alignment
+const float ALIGN_VOLTAGE  = 4.0f;   // [V] voltage used by initFOC alignment
 const float GEAR_RATIO     = 1.0f;   // motor:gimbal (1 = direct drive)
 const float AXIS_SIGN_A    = 1.0f;   // flip to -1 if positive motion is backwards
 const float AXIS_SIGN_B    = 1.0f;
@@ -52,32 +48,41 @@ const float AXIS_SIGN_B    = 1.0f;
 const uint32_t TS_US       = 1000;   // control period [us]
 const float    TS          = TS_US*1e-6f;
 
-// --- 1d. Nominal plant (copy from MATLAB printout; used for feedforward)
+// --- 1d. Nominal plant 
 const float J_NOM    = 6.4e-5f;      // [kg m^2]    [TODO] update after inertia is measured
 const float B_NOM    = 0.017f;       // [N m s/rad] B_eff
 const float KM_NOM   = 0.056f;       // [N m/V]
 float FF_VEL_SCALE   = 1.0f;         // 0..1, matches ctrl.ff_vel
 float FF_ACC_SCALE   = 1.0f;         // 0..1, matches ctrl.ff_acc
 
-// --- 1e. Controller gains [TODO: paste from MATLAB "Controller gains"]
+// --- 1e. Controller gains
 const float KP = 30.0f;              // V/rad
 const float KI = 100.0f;             // V/(rad s)
 const float KD = 0.1f;               // V s/rad
 const float TF = 1e-3f;              // derivative filter [s]
 
-// --- 1f. Soft limits [TODO: PLACEHOLDERS -- set from the mechanical stops
+// --- 1f. Soft limits [PLACEHOLDERS -- set from the mechanical stops
 //         BEFORE enabling closed loop] -------------------------------
 const float DEG2RAD = 0.017453292519943295f;
 const float RAD2DEG = 57.29577951308232f;
-const float ALPHA_MIN = -90.0f*DEG2RAD, ALPHA_MAX = 90.0f*DEG2RAD;
-const float BETA_MIN  = -90.0f*DEG2RAD, BETA_MAX  = 90.0f*DEG2RAD;
+const float ALPHA_MIN = -360.0f*DEG2RAD, ALPHA_MAX = 360.0f*DEG2RAD;
+const float BETA_MIN  = -360.0f*DEG2RAD, BETA_MAX  = 360.0f*DEG2RAD;
 
 // --- 1g. Manual command defaults ------------------------------------
-const float THETA_VMAX_DEFAULT = 90.0f*DEG2RAD;   // [rad/s]
-const float GAMMA_VMAX_DEFAULT = 90.0f*DEG2RAD;   // [rad/s]
+const float THETA_VMAX_DEFAULT = 6000.0f*DEG2RAD;   // [rad/s]
+const float GAMMA_VMAX_DEFAULT = 360.0f*DEG2RAD;   // [rad/s]
+
+// --- 1g2. Trapezoid acceleration limits ---
+const float AXIS_ACCEL_FRACTION = 0.3f;   // fraction of torque-limited accel to use [TODO tune]
+const float AXIS_ACCEL_MAX = AXIS_ACCEL_FRACTION * KM_NOM * UQ_LIMIT / J_NOM;  // [rad/s^2] per gimbal
+// alpha accel = theta_acc + gamma_acc/2, so budget them so the sum stays <= AXIS_ACCEL_MAX
+const float THETA_AMAX_DEFAULT = 0.5f * AXIS_ACCEL_MAX;   // [rad/s^2]
+const float GAMMA_AMAX_DEFAULT = 1.0f * AXIS_ACCEL_MAX;   // [rad/s^2] (gamma/2 on each axis)
+const bool SEQUENCE_GAMMA_AFTER_THETA = true;   // gamma waits for theta move to finish
+
 
 // --- 1h. Logging -----------------------------------------------------
-const uint32_t LOG_DECIM = 10;       // print every Nth control tick
+const uint32_t LOG_DECIM = 1;       // print every Nth control tick
 
 // ===================================================================
 //  2. TYPES
@@ -86,7 +91,7 @@ const uint32_t LOG_DECIM = 10;       // print every Nth control tick
 struct Reference { float pos = 0, vel = 0, acc = 0; };   // [rad, rad/s, rad/s^2]
 
 // [DONE] Discrete PID, filtered derivative on measurement, conditional
-// integration anti-windup. Same structure as simulate_axis in MATLAB.
+// integration anti-windup.
 struct PIDF {
   float Kp, Ki, Kd, Tf, Ts, ulim;
   float I = 0, D = 0, yPrev = 0;
@@ -107,6 +112,74 @@ struct PIDF {
       I = Itry;  uRaw = uTry;
     }
     return constrain(uRaw, -ulim, ulim);
+  }
+};
+
+// One-DOF rest-to-rest move: accelerate at accelMax, cruise at velPeak, decelerate.
+// Short moves become triangular (velPeak < velMax). Handy sizing rule for a triangular
+// move of distance D in time T:  accelMax = 4*D/T^2,  velPeak = 2*D/T.
+struct TrapezoidMove {
+  // --- inputs (set by plan) ---
+  float startPos = 0, endPos = 0;     // [rad]
+  float velMax = 0, accelMax = 0;     // [rad/s], [rad/s^2]
+  // --- derived by plan ---
+  float direction  = 1;               // +1 or -1
+  float distance   = 0;               // |endPos - startPos| [rad]
+  float velPeak    = 0;               // actual peak speed [rad/s]
+  float timeAccel  = 0;               // accel phase duration (= decel phase) [s]
+  float timeCruise = 0;               // constant-velocity phase duration [s]
+  float timeTotal  = 0;               // total move time [s]
+  float distAccel  = 0;               // distance covered during accel phase [rad]
+  // --- runtime ---
+  float timeElapsed = 0;              // [s]
+  bool  active      = false;
+
+  void plan(float p0, float p1, float vMax, float aMax) {
+    startPos = p0;  endPos = p1;
+    velMax = fabsf(vMax);  accelMax = fabsf(aMax);
+    distance  = fabsf(p1 - p0);
+    direction = (p1 >= p0) ? 1.0f : -1.0f;
+    timeElapsed = 0;
+
+    if (distance < 1e-9f || velMax <= 0 || accelMax <= 0) {   // nothing to do: just hold
+      active = false;  velPeak = timeAccel = timeCruise = timeTotal = distAccel = 0;
+      return;
+    }
+    float distToReachVelMax = velMax*velMax / accelMax;       // accel + decel distance
+    if (distance >= distToReachVelMax) {                      // trapezoid
+      velPeak    = velMax;
+      timeAccel  = velMax / accelMax;
+      timeCruise = (distance - distToReachVelMax) / velMax;
+    } else {                                                  // triangle
+      velPeak    = sqrtf(distance * accelMax);
+      timeAccel  = velPeak / accelMax;
+      timeCruise = 0;
+    }
+    distAccel = 0.5f * accelMax * timeAccel * timeAccel;
+    timeTotal = 2*timeAccel + timeCruise;
+    active = true;
+  }
+
+  // Advance by dt and return pos/vel/acc in the move's direction.
+  void sample(float dt, Reference& out) {
+    if (!active) { out.pos = endPos; out.vel = 0; out.acc = 0; return; }
+    timeElapsed += dt;
+    float t = timeElapsed;
+    float s, v, a;                                            // along-path distance, speed, accel
+    if (t >= timeTotal) {                                     // finished
+      s = distance;  v = 0;  a = 0;  active = false;
+    } else if (t < timeAccel) {                               // accelerate
+      a = accelMax;  v = accelMax*t;  s = 0.5f*accelMax*t*t;
+    } else if (t < timeAccel + timeCruise) {                  // cruise
+      a = 0;  v = velPeak;  s = distAccel + velPeak*(t - timeAccel);
+    } else {                                                  // decelerate
+      float td = t - timeAccel - timeCruise;
+      a = -accelMax;  v = velPeak - accelMax*td;
+      s = distAccel + velPeak*timeCruise + velPeak*td - 0.5f*accelMax*td*td;
+    }
+    out.pos = startPos + direction*s;
+    out.vel = direction*v;
+    out.acc = direction*a;
   }
 };
 
@@ -143,10 +216,14 @@ RefSource refSource = RefSource::MANUAL;
 
 // Manual (serial) command state
 struct ManualCmd {
-  float thetaTarget = 0, gammaTarget = 0;                  // [rad]
+  float thetaTarget = 0, gammaTarget = 0;
   float thetaVmax = THETA_VMAX_DEFAULT, gammaVmax = GAMMA_VMAX_DEFAULT;
-  float thetaRef = 0, gammaRef = 0;                        // slewed references
+  float thetaAmax = THETA_AMAX_DEFAULT, gammaAmax = GAMMA_AMAX_DEFAULT;  
+  float thetaRef = 0, gammaRef = 0;
+  bool  gammaPending = false;        // new: gamma move queued, waiting for theta to finish
 } manual;
+
+TrapezoidMove thetaMove, gammaMove;
 
 uint32_t tLastUs = 0, tickCount = 0, overruns = 0;
 bool     logEnabled = false;
@@ -208,8 +285,10 @@ void setup() {
 
   // Sensors: one AS5600 per bus
   sensorA.init(&Wire);
+  Wire.setClock(400000);    
   sensorB.init(&Wire1);
-  // [TODO] confirm the I2C clock (400 kHz) in your SimpleFOC version
+  Wire1.setClock(400000);
+
 
   // Drivers
   driverA.voltage_power_supply = V_SUPPLY;  driverA.voltage_limit = UQ_LIMIT;
@@ -227,10 +306,13 @@ void setup() {
     m->torque_controller = TorqueControlType::voltage;
     m->voltage_limit     = UQ_LIMIT;
     m->voltage_sensor_align = ALIGN_VOLTAGE;
+    m->useMonitoring(Serial);
     m->init();
   }
   // initFOC moves the rotor during alignment: keep the flywheel clear.
+
   // [TODO] store sensor_direction / zero_electric_angle to skip calibration
+
   motorA.initFOC();
   motorB.initFOC();
   motorA.disable();  motorB.disable();
@@ -312,21 +394,29 @@ void updateReference() {
   axisB.ref.pos = constrain(axisB.ref.pos, BETA_MIN,  BETA_MAX);
 }
 
-// Velocity-limited slew toward the manual targets.
-// [TODO] add an acceleration limit (the sim's trapezoid) and set ref.acc;
-//        until then acceleration feedforward is zero for manual moves.
-void manualReferenceStep(Reference& th, Reference& ga) {
-  float dTh = constrain(manual.thetaTarget - manual.thetaRef, -manual.thetaVmax*TS, manual.thetaVmax*TS);
-  float dGa = constrain(manual.gammaTarget - manual.gammaRef, -manual.gammaVmax*TS, manual.gammaVmax*TS);
-  manual.thetaRef += dTh;
-  manual.gammaRef += dGa;
-  th.pos = manual.thetaRef;  th.vel = dTh/TS;  th.acc = 0;
-  ga.pos = manual.gammaRef;  ga.vel = dGa/TS;  ga.acc = 0;
+// Steps theta and gamma trapezoids together, starting gamma only after theta finishes.
+void stepTrapezoidPair(Reference& th, Reference& ga) {
+  thetaMove.sample(TS, th);
+
+  if (manual.gammaPending && !thetaMove.active) {
+    manual.gammaPending = false;
+    gammaMove.plan(manual.gammaRef, manual.gammaTarget, manual.gammaVmax, manual.gammaAmax);
+  }
+
+  gammaMove.sample(TS, ga);
+  manual.thetaRef = th.pos;
+  manual.gammaRef = ga.pos;
 }
+
+void manualReferenceStep(Reference& th, Reference& ga) {
+  stepTrapezoidPair(th, ga);
+}
+
 
 // [DONE] u_ff = (J*a*scale + B_eff*v*scale)/Km, from the nominal model
 void computeFeedforward(Axis& ax) {
-  ax.uff = (FF_ACC_SCALE*J_NOM*ax.ref.acc + FF_VEL_SCALE*B_NOM*ax.ref.vel)/KM_NOM;
+  ax.uff = 0;
+  //(FF_ACC_SCALE*J_NOM*ax.ref.acc + FF_VEL_SCALE*B_NOM*ax.ref.vel)/KM_NOM;
 }
 
 // [TODO] fault checks that call disableClosedLoop(reason), e.g.:
@@ -343,6 +433,7 @@ void checkFaults() {
 // ===================================================================
 
 bool enableClosedLoop() {
+  manual.gammaPending = false;
   if (sysState == SysState::FAULT) { Serial.println("In FAULT: clear with 'dis' first."); return false; }
   readAxes();
   for (Axis* ax : {&axisA, &axisB}) {
@@ -352,6 +443,8 @@ bool enableClosedLoop() {
   // Bumpless: start from where the gimbals are now
   manual.thetaRef = manual.thetaTarget = (axisA.y + axisB.y)/2;
   manual.gammaRef = manual.gammaTarget =  axisA.y - axisB.y;
+  thetaMove.plan(manual.thetaRef, manual.thetaRef, 0, 0);   // start at rest, holding
+  gammaMove.plan(manual.gammaRef, manual.gammaRef, 0, 0);
   refSource = RefSource::MANUAL;
   tLastUs = micros();
   motorA.enable();  motorB.enable();
@@ -373,15 +466,35 @@ void disableClosedLoop(const char* reason) {
 //  9. MANUAL COMMANDS
 // ===================================================================
 
-void commandTheta(float theta) { manual.thetaTarget = theta; refSource = RefSource::MANUAL; }
-void commandGamma(float gamma) { manual.gammaTarget = gamma; refSource = RefSource::MANUAL; }
+void commandTheta(float theta) {
+  manual.thetaTarget = theta;  refSource = RefSource::MANUAL;
+  thetaMove.plan(manual.thetaRef, theta, manual.thetaVmax, manual.thetaAmax);
+}
+
+void commandGamma(float gamma) {
+  manual.gammaTarget = gamma;
+  refSource = RefSource::MANUAL;
+  if (SEQUENCE_GAMMA_AFTER_THETA && thetaMove.active) {
+    manual.gammaPending = true;      // start it later, when theta is done
+  } else {
+    manual.gammaPending = false;
+    gammaMove.plan(manual.gammaRef, gamma, manual.gammaVmax, manual.gammaAmax);
+  }
+}
+
 void commandThetaGamma(float theta, float gamma) { commandTheta(theta); commandGamma(gamma); }
 void setThetaSpeedLimit(float vmax) { manual.thetaVmax = fabsf(vmax); }
 void setGammaSpeedLimit(float vmax) { manual.gammaVmax = fabsf(vmax); }
 
+void setThetaAccelLimit(float amax) { manual.thetaAmax = fabsf(amax); }
+void setGammaAccelLimit(float amax) { manual.gammaAmax = fabsf(amax); }
+
 void holdPosition() {
+  manual.gammaPending = false;
   manual.thetaTarget = manual.thetaRef;
   manual.gammaTarget = manual.gammaRef;
+  thetaMove.plan(manual.thetaRef, manual.thetaRef, 0, 0);   // distance 0 -> cancels the move
+  gammaMove.plan(manual.gammaRef, manual.gammaRef, 0, 0);
   refSource = RefSource::MANUAL;
 }
 
@@ -429,7 +542,13 @@ void handleCommand(char* line) {
   else if (!strcmp(cmd, "status")) printStatus();
   else if (!strcmp(cmd, "traj"))   { if (!trajectoryStart()) Serial.println("trajectory: not implemented"); }
   else if (!strcmp(cmd, "help"))   printHelp();
-  // [TODO] "kp/ki/kd/tf <val>" live gain tuning, "ffv/ffa <0..1>", "fall" test trigger
+  else if (!strcmp(cmd, "kp")  && a1)  { axisA.pid.Kp = atof(a1); axisB.pid.Kp = atof(a1); }
+  else if (!strcmp(cmd, "ki")  && a1)  { axisA.pid.Ki = atof(a1); axisB.pid.Ki = atof(a1); }
+  else if (!strcmp(cmd, "kd")  && a1)  { axisA.pid.Kd = atof(a1); axisB.pid.Kd = atof(a1); }
+  else if (!strcmp(cmd, "tf")  && a1)  { axisA.pid.Tf = atof(a1); axisB.pid.Tf = atof(a1); }
+  else if (!strcmp(cmd, "ath") && a1) setThetaAccelLimit(DEG2RAD*atof(a1));
+  else if (!strcmp(cmd, "aga") && a1) setGammaAccelLimit(DEG2RAD*atof(a1));
+  // [TODO] "ffv/ffa <0..1>", "fall" test trigger
   else Serial.println("? (type 'help')");
 }
 
@@ -438,6 +557,7 @@ void printHelp() {
   Serial.println("th <deg>            theta target       ga <deg>   gamma target");
   Serial.println("pos <theta> <gamma> both targets [deg]");
   Serial.println("vth <deg/s>         theta speed limit  vga <deg/s> gamma speed limit");
+  Serial.println("ath <deg/s2>        theta accel limit  aga <deg/s2> gamma accel limit");
   Serial.println("hold | zero         freeze refs | set current pose as zero (disabled only)");
   Serial.println("log on|off          CSV stream: t_ms,refA,yA,uA,refB,yB,uB (deg, V)");
   Serial.println("status | traj | help");
@@ -483,6 +603,7 @@ void supervisorUpdate() {
 // [TODO] start a trajectory. Options: port point_to_point() from the MATLAB
 // script and generate online, or stream a precomputed table (export from MATLAB).
 bool trajectoryStart() {
+
   return false;
 }
 
@@ -491,6 +612,7 @@ bool trajectoryNext(Reference& th, Reference& ga) {
   (void)th; (void)ga;
   return false;
 }
+
 
 // [TODO] fall detection: inputs and thresholds to be decided (IMU, etc.).
 bool fallDetected() {
