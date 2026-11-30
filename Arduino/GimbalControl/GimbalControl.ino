@@ -37,7 +37,7 @@
 // --- 1b. Motor / driver ---------------------------------------------
 const int   POLE_PAIRS     = 11;      
 const float V_SUPPLY       = 20.0f;  // [V]
-const float UQ_LIMIT       = 6.0f;   // [V] same value as hw.Uq_lim in MATLAB
+const float UQ_LIMIT       = 12.0f;   // [V] same value as hw.Uq_lim in MATLAB
 const float PWM_FREQ_HZ    = 25000;  // [Hz]
 const float ALIGN_VOLTAGE  = 4.0f;   // [V] voltage used by initFOC alignment
 const float GEAR_RATIO     = 1.0f;   // motor:gimbal (1 = direct drive)
@@ -56,9 +56,9 @@ float FF_VEL_SCALE   = 1.0f;         // 0..1, matches ctrl.ff_vel
 float FF_ACC_SCALE   = 1.0f;         // 0..1, matches ctrl.ff_acc
 
 // --- 1e. Controller gains
-const float KP = 30.0f;              // V/rad
-const float KI = 100.0f;             // V/(rad s)
-const float KD = 0.1f;               // V s/rad
+const float KP = 35.0f;              // V/rad
+const float KI = 0.5f;             // V/(rad s)
+const float KD = 0.5f;               // V s/rad
 const float TF = 1e-3f;              // derivative filter [s]
 
 // --- 1f. Soft limits [PLACEHOLDERS -- set from the mechanical stops
@@ -385,9 +385,9 @@ void updateReference() {
     case RefSource::FALL_RESPONSE: fallResponseNext(th, ga);      break;
   }
 
-  // alpha = theta + gamma/2, beta = theta - gamma/2  (linear, so vel/acc map the same way)
-  axisA.ref.pos = th.pos + ga.pos/2;  axisA.ref.vel = th.vel + ga.vel/2;  axisA.ref.acc = th.acc + ga.acc/2;
-  axisB.ref.pos = th.pos - ga.pos/2;  axisB.ref.vel = th.vel - ga.vel/2;  axisB.ref.acc = th.acc - ga.acc/2;
+  axisA.ref.pos = th.pos + ga.pos;  axisA.ref.vel = th.vel + ga.vel;  axisA.ref.acc = th.acc + ga.acc;
+  axisB.ref.pos = th.pos - ga.pos;  axisB.ref.vel = th.vel - ga.vel;  axisB.ref.acc = th.acc - ga.acc;
+
 
   // Soft limits on each gimbal [TODO: also zero vel/acc when clamped]
   axisA.ref.pos = constrain(axisA.ref.pos, ALPHA_MIN, ALPHA_MAX);
@@ -442,7 +442,7 @@ bool enableClosedLoop() {
   }
   // Bumpless: start from where the gimbals are now
   manual.thetaRef = manual.thetaTarget = (axisA.y + axisB.y)/2;
-  manual.gammaRef = manual.gammaTarget =  axisA.y - axisB.y;
+  manual.gammaRef = manual.gammaTarget = (axisA.y - axisB.y)/2;
   thetaMove.plan(manual.thetaRef, manual.thetaRef, 0, 0);   // start at rest, holding
   gammaMove.plan(manual.gammaRef, manual.gammaRef, 0, 0);
   refSource = RefSource::MANUAL;
@@ -570,7 +570,7 @@ void printStatus() {
   Serial.print("  alpha="); Serial.print(RAD2DEG*axisA.y, 2);
   Serial.print("  beta=");  Serial.print(RAD2DEG*axisB.y, 2);
   Serial.print("  theta="); Serial.print(RAD2DEG*(axisA.y + axisB.y)/2, 2);
-  Serial.print("  gamma="); Serial.print(RAD2DEG*(axisA.y - axisB.y), 2);
+Serial.print("  gamma="); Serial.print(RAD2DEG*(axisA.y - axisB.y)/2, 2);
   Serial.print("  targets(th,ga)="); Serial.print(RAD2DEG*manual.thetaTarget, 1);
   Serial.print(","); Serial.print(RAD2DEG*manual.gammaTarget, 1);
   Serial.print("  overruns="); Serial.println(overruns);
