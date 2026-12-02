@@ -61,7 +61,7 @@ clear; close all;
 folderPath = "C:\Users\alexa\OneDrive - UBC\julieib@student.ubc.ca's files - Capstone 2026 - Group 2\Dossier 7 - " + ...
     "Critical Function Prototype\CFP CSVs\Direct Drive\gamma";
 
-file = fullfile(folderPath, '90-360-3000.csv');
+file = fullfile(folderPath, 'neg90-180-3000.txt');
 data = readmatrix(file);
 
 time =      data(:, 1);
@@ -77,7 +77,7 @@ t_s = time / 1000;                       % ms -> s
 fs  = 1 / median(diff(t_s));             % actual sample rate
 fc  = 10;                                % Hz
 
-Gamma       = abs(MotorB - MotorA;
+Gamma       = MotorB - MotorA;
 GammaTarget = TargetB - TargetA;
 
 Gamma       = lowpass(Gamma,       fc, fs);
@@ -87,11 +87,18 @@ VGamma  = gradient(Gamma,       t_s);   % deg/s
 VGammaT = gradient(GammaTarget, t_s);   % deg/s
 GammaVelocityError = VGamma - VGammaT;   % consistent with what's plotted
 
+thetag = atan((sin(MotorA*pi/180)+sin(MotorB*pi/180)./(cos(MotorA*pi/180)+cos(MotorB*pi/180))));
+thetag_target = atan((sin(TargetA*pi/180)+sin(TargetB*pi/180)./(cos(TargetA*pi/180)+cos(TargetB*pi/180))));
+thetag = thetag*180/pi;
+thetag_target = thetag_target*180/pi;
+%Vthetag = gradient(thetag, time/1000);
+%Vthetag_target = gradient(thetag_target, time/1000);
+
 figure(3);
 yyaxis left;
-plot(time, MotorA, LineWidth=2, Color="b");
+plot(time, MotorA, LineWidth=2, LineStyle ='-', Color="b");
 hold on;
-plot(time, MotorB, LineWidth=2, Color="c")
+plot(time, MotorB, LineWidth=2, LineStyle ='-', Color="c")
 ylabel('Motor Angle (deg)');
 yyaxis right;
 plot(time, ErrorA, LineWidth=1, LineStyle="-", Color="r")
@@ -104,27 +111,37 @@ grid on;
 n=50;
 
 figure(4);
-plot(time(1:end-n), VGamma(1:end-n), LineWidth=2, LineStyle='-', Color="b");
+plot(time(1:end-n), VGamma(1:end-n)*pi/180, LineWidth=2, LineStyle='-', Color="b");
 hold on;
-plot(time(1:end-n), VGammaT(1:end-n), LineWidth=2, LineStyle='--', Color="c");
-ylabel('Gamma Velocity (deg/s)');
+plot(time(1:end-n), VGammaT(1:end-n)*pi/180, LineWidth=2, LineStyle='--', Color="c");
+ylabel('Gamma Velocity (rad/s)');
 legend('Gamma dot', 'Gamma dot Target');
 title('Scissor velocity Gamma dot & Gamma dot Error');
 grid on;
 
 figure(5)
-plot(time(1:end-n), GammaVelocityError(1:end-n), LineWidth=1, LineStyle="-", Color="r");
-ylabel('Gamma dot Error (deg/s)');
+plot(time(1:end-n), GammaVelocityError(1:end-n)*pi/180, LineWidth=1, LineStyle="-", Color="r");
+ylabel('Gamma dot Error (rad/s)');
 xlabel('time (ms)');
 legend('Gamma dot Error');
 title('Scissor velocity Gamma dot & Gamma dot Error');
+grid on;
+
+figure(6)
+plot(time, thetag, LineWidth=2, LineStyle='-', Color="b");
+hold on;
+plot(time, thetag_target, LineWidth=2, LineStyle='--', Color="c");
+ylabel('Theta-g (deg)');
+xlabel('time (ms)');
+legend('Theta-g', 'Theta-g Target');
+title('Scissor Theta-g ');
 grid on;
 
 %% Helper Functions:
 
 function [t, index, start_index] = findsettle(time, position, target)
 
-velA = diff(position) ./ diff(time);
+velA = diff(position) ./ diff(time/1000);
 [~,idx] = max(abs(velA));
 steady = mean(position(end-20:end));
 start = mean(target(1:20));

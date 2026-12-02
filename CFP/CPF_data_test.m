@@ -61,7 +61,7 @@ clear; close all;
 folderPath = "C:\Users\alexa\OneDrive - UBC\julieib@student.ubc.ca's files - Capstone 2026 - Group 2\Dossier 7 - " + ...
     "Critical Function Prototype\CFP CSVs\Direct Drive\gamma";
 
-file = fullfile(folderPath, '90-360-3000.csv');
+file = fullfile(folderPath, 'neg90-180-3000.txt');
 data = readmatrix(file);
 
 time =      data(:, 1);
@@ -86,6 +86,15 @@ GammaTarget = lowpass(GammaTarget, fc, fs);
 VGamma  = gradient(Gamma,       t_s);   % deg/s
 VGammaT = gradient(GammaTarget, t_s);   % deg/s
 GammaVelocityError = VGamma - VGammaT;   % consistent with what's plotted
+
+thetag = (MotorB-MotorA)/2 + MotorA;
+thetag_target = (TargetB-TargetA)/2 + TargetA;
+
+thetag       = lowpass(thetag,       fc, fs);
+thetag_target = lowpass(thetag_target, fc, fs);
+
+%Vthetag = gradient(thetag, time/1000);
+%Vthetag_target = gradient(thetag_target, time/1000);
 
 figure(3);
 yyaxis left;
@@ -118,6 +127,16 @@ ylabel('Gamma dot Error (rad/s)');
 xlabel('time (ms)');
 legend('Gamma dot Error');
 title('Scissor velocity Gamma dot & Gamma dot Error');
+grid on;
+
+figure(6)
+plot(time, thetag, LineWidth=2, LineStyle='-', Color="b");
+hold on;
+plot(time, thetag_target, LineWidth=2, LineStyle='--', Color="c");
+ylabel('Theta-g (deg)');
+xlabel('time (ms)');
+legend('Theta-g', 'Theta-g Target');
+title('Scissor Theta-g');
 grid on;
 
 %% Helper Functions:
