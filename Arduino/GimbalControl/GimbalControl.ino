@@ -32,7 +32,76 @@
 #define B_PWM2   1
 #define B_PWM3   2
 #define B_EN     3
-// I2C: Wire (SDA 18/SCL 19) for A, Wire1 (SDA 17/SCL 16) for B
+// I2C: Wire (SDA 18/SCL 19) for A, Wire1 (SDA 17/SCL 16) for B, Wire2 (SDA 25/SCL 24) for IMU
+
+// --- 1aa MPU config --------------------------------------------
+
+// ----------- MPU Decimation -------------
+
+static const int IMU_DECIM = 6;
+
+// ---------- Register addresses ----------
+static const uint8_t REG_GYRO_CONFIG  = 0x1B;
+static const uint8_t REG_ACCEL_CONFIG = 0x1C;
+static const uint8_t REG_SENSOR_START = 0x3B;  // ACCEL_XOUT_H, start of the burst block
+static const uint8_t REG_PWR_MGMT_1   = 0x6B;
+static const uint8_t REG_CONFIG = 0x1A;
+static const uint8_t GYRO_DLPF_CFG = 2;
+// ---------- Burst read layout: accel XYZ, temp, gyro XYZ ----------
+static const uint8_t BYTES_PER_VALUE  = 2;  // 16-bit, big-endian
+static const uint8_t VALUES_PER_BURST = 7;  // ax, ay, az, temp, gx, gy, gz
+static const uint8_t SENSOR_BURST_LEN = VALUES_PER_BURST * BYTES_PER_VALUE;  // 14
+
+static const uint8_t REG_ACCEL_START = 0x3B;  // ACCEL_XOUT_H
+static const uint8_t REG_GYRO_START  = 0x43;  // GYRO_XOUT_H
+static const uint8_t AXIS_SET_LEN    = 3 * BYTES_PER_VALUE;  // 6 bytes: one XYZ triplet
+
+
+// ---------- Full-scale range settings ----------
+// Each enum value is the 2-bit field written to the config register AND the
+// index into the matching lookup table below, so the scale factor can never
+// disagree with what was sent to the sensor.
+enum AccelRange : uint8_t { ACCEL_2G = 0, ACCEL_4G = 1, ACCEL_8G = 2, ACCEL_16G = 3 };
+enum GyroRange  : uint8_t { GYRO_250DPS = 0, GYRO_500DPS = 1, GYRO_1000DPS = 2, GYRO_2000DPS = 3 };
+enum IMUReadMode : uint8_t { READ_ALL = 0, READ_GYRO = 1, READ_ACCEL = 2 };
+
+
+static const uint8_t RANGE_SHIFT = 3;  // AFS_SEL / FS_SEL live in bits 4:3 of their registers
+
+static const float ACCEL_LSB_PER_G[4]  = {16384.0f, 8192.0f, 4096.0f, 2048.0f};
+static const float GYRO_LSB_PER_DPS[4] = {131.0f, 65.5f, 32.8f, 16.4f};
+
+// ---------- Temperature (fixed scaling, no range setting) ----------
+// degC = raw / TEMP_LSB_PER_C + TEMP_OFFSET_C
+static const float TEMP_LSB_PER_C = 340.0f;
+static const float TEMP_OFFSET_C  = 36.53f;
+
+// ---------- Gyro calibration ----------
+static const uint16_t GYRO_CAL_SAMPLES  = 500;
+static const uint8_t  GYRO_CAL_DELAY_MS = 2;  // 500 samples * 2 ms = ~1 s, sensor must be still
+
+// ---------- Data structures ----------
+ struct IMUSensor {
+  uint8_t     chip_address;
+  AccelRange  accel_range;
+  GyroRange   gyro_range;
+  IMUReadMode read_mode;    
+  float accel_lsb_per_g;                         // filled in by MPUConfig from the lookup table
+  float gyro_lsb_per_dps;                        // filled in by MPUConfig from the lookup table
+  float gyro_bias_x, gyro_bias_y, gyro_bias_z;   // deg/s, filled in by calibrateGyro
+  float axg, ayg, azg;                           // g
+  float gxd, gyd, gzd;                           // deg/s, bias-corrected
+  float temp_c;                                  // degC
+};
+
+struct IMURaw {
+  int16_t ax, ay, az, t, gx, gy, gz;
+};
+
+// IMUSensor MPU6050_1 = {0x68, ACCEL_2G, GYRO_2000DPS, READ_GYRO};
+// IMUSensor MPU6050_2 = {0x68, ACCEL_2G, GYRO_2000DPS, READ_GYRO};
+IMUSensor MPU6050_3 = {0x68, ACCEL_2G, GYRO_2000DPS, READ_ACCEL};
+
 
 // --- 1b. Motor / driver ---------------------------------------------
 const int   POLE_PAIRS     = 11;      
@@ -82,7 +151,7 @@ const bool SEQUENCE_GAMMA_AFTER_THETA = true;   // gamma waits for theta move to
 
 
 // --- 1h. Logging -----------------------------------------------------
-const uint32_t LOG_DECIM = 1;       // print every Nth control tick
+const uint32_t LOG_DECIM = 6;       // print every Nth control tick
 
 // ===================================================================
 //  2. TYPES
@@ -206,6 +275,7 @@ BLDCDriver3PWM     driverA(A_PWM1, A_PWM2, A_PWM3, A_EN);
 BLDCDriver3PWM     driverB(B_PWM1, B_PWM2, B_PWM3, B_EN);
 MagneticSensorI2C  sensorA(AS5600_I2C), sensorB(AS5600_I2C);
 
+
 Axis axisA, axisB;
 
 // ===================================================================
@@ -246,6 +316,11 @@ void  setGammaSpeedLimit(float vmax);           // [DONE]
 void  holdPosition();                           // [DONE] freeze at current refs
 void  zeroAxes();                               // [DONE] current pose becomes alpha = beta = 0
 
+// --- MPU6050 ---
+void MPUConfig(IMUSensor* sensor, TwoWire* wire);
+bool calibrateGyro(IMUSensor* sensor, TwoWire* wire, uint16_t samples);
+bool readSensor(IMUSensor* sensor, TwoWire* wire);
+
 // --- Control tick pieces ---
 void  controlTick();                            // [DONE] runs every TS_US
 void  readAxes();                               // [DONE]
@@ -285,10 +360,24 @@ void setup() {
 
   // Sensors: one AS5600 per bus
   sensorA.init(&Wire);
-  Wire.setClock(400000);    
+  Wire.setClock(400000);
+  
+  // MPUConfig(&MPU6050_1, &Wire);
+
   sensorB.init(&Wire1);
   Wire1.setClock(400000);
+  // MPUConfig(&MPU6050_2, &Wire1);
 
+  // MPU sensors
+  Wire2.begin();  // once per bus, not per sensor
+  Wire2.setClock(400000);
+  MPUConfig(&MPU6050_3, &Wire2);
+  delay(100);
+
+    
+  Serial.println("Calibrating gyros, keep sensors still...");
+  // if (!calibrateGyro(&MPU6050_1, &Wire, GYRO_CAL_SAMPLES)) Serial.println("IMU 1 calibration failed");
+  // if (!calibrateGyro(&MPU6050_2, &Wire1, GYRO_CAL_SAMPLES)) Serial.println("IMU 2 calibration failed");
 
   // Drivers
   driverA.voltage_power_supply = V_SUPPLY;  driverA.voltage_limit = UQ_LIMIT;
@@ -354,6 +443,10 @@ void loop() {
 
 void controlTick() {
   readAxes();
+  // if (tickCount % IMU_DECIM == 0) readSensor(&MPU6050_1, &Wire);
+  // if (tickCount % IMU_DECIM == 2) readSensor(&MPU6050_2, &Wire1);
+  if (tickCount % IMU_DECIM == 4) readSensor(&MPU6050_3, &Wire2);
+
   checkFaults();
   supervisorUpdate();
 
@@ -559,7 +652,7 @@ void printHelp() {
   Serial.println("vth <deg/s>         theta speed limit  vga <deg/s> gamma speed limit");
   Serial.println("ath <deg/s2>        theta accel limit  aga <deg/s2> gamma accel limit");
   Serial.println("hold | zero         freeze refs | set current pose as zero (disabled only)");
-  Serial.println("log on|off          CSV stream: t_ms,refA,yA,uA,refB,yB,uB (deg, V)");
+  Serial.println("log on|off          CSV stream: t_ms,refA,yA,uA,refB,yB,uB,gxA,gyA,gzA,gxB,gyB,gzB,axFrame,ayFrame,azFrame (deg, V,deg/s, g)");
   Serial.println("status | traj | help");
 }
 
@@ -578,12 +671,26 @@ Serial.print("  gamma="); Serial.print(RAD2DEG*(axisA.y - axisB.y)/2, 2);
 
 void logSample() {
   Serial.print(millis());                      Serial.print(',');
+
   Serial.print(RAD2DEG*axisA.ref.pos, 3);      Serial.print(',');
   Serial.print(RAD2DEG*axisA.y, 3);            Serial.print(',');
   Serial.print(axisA.u, 3);                    Serial.print(',');
+
   Serial.print(RAD2DEG*axisB.ref.pos, 3);      Serial.print(',');
   Serial.print(RAD2DEG*axisB.y, 3);            Serial.print(',');
-  Serial.println(axisB.u, 3);
+  Serial.print(axisB.u, 3);                  Serial.print(',');
+  
+  // Serial.print(MPU6050_1.gxd);                 Serial.print(',');
+  // Serial.print(MPU6050_1.gyd);                 Serial.print(',');
+  // Serial.print(MPU6050_1.gzd);                 Serial.print(',');
+  
+  // Serial.print(MPU6050_2.gxd);                 Serial.print(',');
+  // Serial.print(MPU6050_2.gyd);                 Serial.print(',');
+  // Serial.print(MPU6050_2.gzd);                 Serial.print(',');
+
+  Serial.print(MPU6050_3.axg);                 Serial.print(',');
+  Serial.print(MPU6050_3.ayg);                 Serial.print(',');
+  Serial.println(MPU6050_3.azg);
 }
 
 // ===================================================================
@@ -622,4 +729,125 @@ bool fallDetected() {
 // [TODO] reference generation during a fall response.
 void fallResponseNext(Reference& th, Reference& ga) {
   (void)th; (void)ga;
+}
+
+
+// ============================================================
+// MPU6050 driver functions
+// ============================================================
+
+// ---------- Low-level helpers ----------
+static void writeReg(TwoWire* wire, uint8_t addr, uint8_t reg, uint8_t val) {
+  wire->beginTransmission(addr);
+  wire->write(reg);
+  wire->write(val);
+  wire->endTransmission(true);
+}
+
+static int16_t read16(TwoWire* wire) {
+  uint8_t hi = wire->read();  // separate statements guarantee byte order
+  uint8_t lo = wire->read();
+  return (int16_t)((hi << 8) | lo);
+}
+
+// Burst-reads the full block into raw counts. Returns false on any bus error.
+
+static bool readRaw(IMUSensor* sensor, TwoWire* wire, IMURaw* raw) {
+  *raw = IMURaw{};   // zero everything, so fields we don't read are 0 rather than garbage
+
+  uint8_t startReg, len;
+  switch (sensor->read_mode) {
+    case READ_GYRO:  startReg = REG_GYRO_START;   len = AXIS_SET_LEN;     break;
+    case READ_ACCEL: startReg = REG_ACCEL_START;  len = AXIS_SET_LEN;     break;
+    default:         startReg = REG_SENSOR_START; len = SENSOR_BURST_LEN; break;
+  }
+
+  wire->beginTransmission(sensor->chip_address);
+  wire->write(startReg);
+  if (wire->endTransmission(false) != 0) return false;  // false = repeated start
+
+  uint8_t got = wire->requestFrom(sensor->chip_address, len, (uint8_t)true);
+  if (got != len) return false;
+
+  switch (sensor->read_mode) {
+    case READ_GYRO:
+      raw->gx = read16(wire);
+      raw->gy = read16(wire);
+      raw->gz = read16(wire);
+      break;
+    case READ_ACCEL:
+      raw->ax = read16(wire);
+      raw->ay = read16(wire);
+      raw->az = read16(wire);
+      break;
+    default:
+      raw->ax = read16(wire);
+      raw->ay = read16(wire);
+      raw->az = read16(wire);
+      raw->t  = read16(wire);
+      raw->gx = read16(wire);
+      raw->gy = read16(wire);
+      raw->gz = read16(wire);
+      break;
+  }
+  return true;
+}
+
+// ---------- Public functions ----------
+// Set sensor->accel_range / gyro_range before calling; scale factors follow automatically.
+void MPUConfig(IMUSensor* sensor, TwoWire* wire) {
+  writeReg(wire, sensor->chip_address, REG_PWR_MGMT_1, 0x01);  // wake up
+  writeReg(wire, sensor->chip_address, REG_GYRO_CONFIG,  (uint8_t)(sensor->gyro_range  << RANGE_SHIFT));
+  writeReg(wire, sensor->chip_address, REG_ACCEL_CONFIG, (uint8_t)(sensor->accel_range << RANGE_SHIFT));
+  writeReg(wire, sensor->chip_address, REG_CONFIG, GYRO_DLPF_CFG);
+  
+  sensor->gyro_lsb_per_dps = GYRO_LSB_PER_DPS[sensor->gyro_range];
+  sensor->accel_lsb_per_g  = ACCEL_LSB_PER_G[sensor->accel_range];
+}
+
+// Averages gyro output while the sensor is stationary and stores it as the bias.
+// Call after MPUConfig (needs the scale factor). Returns false if a read fails.
+bool calibrateGyro(IMUSensor* sensor, TwoWire* wire, uint16_t samples) {
+  if (sensor->read_mode == READ_ACCEL) return false;  // no gyro data to calibrate
+
+  int32_t sx = 0, sy = 0, sz = 0;
+  IMURaw raw;
+
+  for (uint16_t i = 0; i < samples; i++) {
+    if (!readRaw(sensor, wire, &raw)) return false;
+    sx += raw.gx;
+    sy += raw.gy;
+    sz += raw.gz;
+    delay(GYRO_CAL_DELAY_MS);
+  }
+
+  // Stored in deg/s so the bias stays valid if you later change the gyro range
+  sensor->gyro_bias_x = ((float)sx / samples) / sensor->gyro_lsb_per_dps;
+  sensor->gyro_bias_y = ((float)sy / samples) / sensor->gyro_lsb_per_dps;
+  sensor->gyro_bias_z = ((float)sz / samples) / sensor->gyro_lsb_per_dps;
+  return true;
+}
+
+bool readSensor(IMUSensor* sensor, TwoWire* wire) {
+  IMURaw raw;
+  if (!readRaw(sensor, wire, &raw)) return false;
+
+  const bool doAccel = (sensor->read_mode != READ_GYRO);
+  const bool doGyro  = (sensor->read_mode != READ_ACCEL);
+  const bool doTemp  = (sensor->read_mode == READ_ALL);
+
+  if (doAccel) {
+    sensor->axg = raw.ax / sensor->accel_lsb_per_g;
+    sensor->ayg = raw.ay / sensor->accel_lsb_per_g;
+    sensor->azg = raw.az / sensor->accel_lsb_per_g;
+  }
+  if (doTemp) {
+    sensor->temp_c = raw.t / TEMP_LSB_PER_C + TEMP_OFFSET_C;
+  }
+  if (doGyro) {
+    sensor->gxd = raw.gx / sensor->gyro_lsb_per_dps - sensor->gyro_bias_x;
+    sensor->gyd = raw.gy / sensor->gyro_lsb_per_dps - sensor->gyro_bias_y;
+    sensor->gzd = raw.gz / sensor->gyro_lsb_per_dps - sensor->gyro_bias_z;
+  }
+  return true;
 }
